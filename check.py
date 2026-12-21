@@ -1,4 +1,4 @@
-"""晴れる屋「福箱2027」が出たら Discord に知らせる小さな bot。
+"""晴れる屋「福箱2027」が出たら、Discord に招待した bot が知らせる小さな仕組み。
 
 GitHub Actions から 15 分おきに動かす前提。追加のライブラリは不要（Python 標準のみ）。
 
@@ -7,8 +7,9 @@ GitHub Actions から 15 分おきに動かす前提。追加のライブラリ�
   python check.py --mode test    # テスト: 今の件数を Discord に 1 回送るだけ
   python check.py --mode check --dry-run   # Discord に送らず画面に出すだけ
 
-環境変数:
-  DISCORD_WEBHOOK_URL  Discord の Webhook URL（GitHub の Secret に入れる）
+環境変数（GitHub の Secret に入れる）:
+  DISCORD_BOT_TOKEN    Discord Developer Portal で作った bot のトークン
+  DISCORD_CHANNEL_ID   投稿先チャンネルのID。複数ならカンマ区切り（例: 111,222）
 """
 
 from __future__ import annotations
@@ -32,7 +33,8 @@ DETAIL_URL = "https://www.hareruyamtg.com/ja/products/detail/{product}?lang=JP"
 
 # 個人情報を含まない汎用の名前
 USER_AGENT = "Mozilla/5.0 (compatible; fukubako-watch/1.0)"
-DISCORD_USER_AGENT = "DiscordBot (fukubako-watch, 1.0)"
+DISCORD_USER_AGENT = "DiscordBot (https://github.com, 1.0)"
+DISCORD_API_BASE = os.environ.get("DISCORD_API_BASE", "https://discord.com/api/v10")
 
 STATE_FILE = Path(__file__).resolve().parent / "state" / "notified.json"
 
@@ -137,34 +139,62 @@ def build_messages(new_docs: list[dict], total: int) -> list[str]:
     return messages
 
 
-def send_discord(content: str, webhook_url: str | None, dry_run: bool) -> None:
-    if dry_run or not webhook_url:
-        print("---- Discord に送る内容（送信はしていません）----")
+class DiscordError(Exception):
+    pass
+
+
+DISCORD_HINTS = {
+    401: "bot のトークンが違います。DISCORD_BOT_TOKEN を入れ直してください（Reset Token した場合は新しい方）。",
+    403: "bot がそのチャンネルに投稿できません。bot がサーバーに入っているか、チャンネルの「チャンネルを見る」「メッセージを送信」が許可されているか確かめてください。",
+    404: "チャンネルが見つかりません。DISCORD_CHANNEL_ID がチャンネルのIDか（サーバーIDやメッセージIDではないか）確かめてください。",
+}
+
+
+def send_discord(content: str, token: str | None, channel_ids: list[str], dry_run: bool) -> None:
+    if dry_run or not token:
+        print(f"---- Discord（チャンネル {channel_ids}）に送る内容（送信はしていません）----")
         print(content)
         return
-    payload = json.dumps({"content": content}).encode("utf-8")
-    req = urllib.request.Request(
-        webhook_url,
-        data=payload,
-        headers={"Content-Type": "application/json", "User-Agent": DISCORD_USER_AGENT},
-        method="POST",
-    )
-    for attempt in range(3):
-        try:
-            with urllib.request.urlopen(req, timeout=20):
-                return
-        except urllib.error.HTTPError as e:
-            if e.code == 429 and attempt < 2:
-                time.sleep(5)
-                continue
-            raise
+    payload = json.dumps(
+        {"content": content, "allowed_mentions": {"parse": []}}
+    ).encode("utf-8")
+    for channel_id in channel_ids:
+        req = urllib.request.Request(
+            f"{DISCORD_API_BASE}/channels/{channel_id}/messages",
+            data=payload,
+            headers={
+                "Authorization": f"Bot {token}",
+                "Content-Type": "application/json",
+                "User-Agent": DISCORD_USER_AGENT,
+            },
+            method="POST",
+        )
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=20):
+                    break
+            except urllib.error.HTTPError as e:
+                if e.code == 429 and attempt < 2:
+                    time.sleep(5)
+                    continue
+                hint = DISCORD_HINTS.get(e.code, "")
+                raise DiscordError(f"チャンネル {channel_id} への投稿に失敗しました（{e.code}）。{hint}")
 
 
 def run(mode: str, dry_run: bool, fetch=fetch_products) -> int:
-    webhook = os.environ.get("DISCORD_WEBHOOK_URL", "").strip() or None
-    if not webhook and not dry_run:
-        print("DISCORD_WEBHOOK_URL が設定されていません。GitHub の Secret を確かめてください。")
-        return 1
+    token = os.environ.get("DISCORD_BOT_TOKEN", "").strip() or None
+    channel_ids = [
+        c.strip() for c in os.environ.get("DISCORD_CHANNEL_ID", "").split(",") if c.strip()
+    ]
+    if not dry_run:
+        missing = [n for n, v in (("DISCORD_BOT_TOKEN", token), ("DISCORD_CHANNEL_ID", channel_ids)) if not v]
+        if missing:
+            print(f"{' と '.join(missing)} が設定されていません。GitHub の Secret を確かめてください。")
+            return 1
+        bad = [c for c in channel_ids if not c.isdigit()]
+        if bad:
+            print(f"DISCORD_CHANNEL_ID は数字のIDにしてください（今の値に数字以外が含まれています）。")
+            return 1
 
     total, docs = fetch()
     print(f"福箱2027: {total} 件")
@@ -172,7 +202,8 @@ def run(mode: str, dry_run: bool, fetch=fetch_products) -> int:
     if mode == "test":
         send_discord(
             f"✅ テスト通知です。晴れる屋の福箱2027は今 {total} 件載っています。\n{LIST_PAGE_URL}",
-            webhook,
+            token,
+            channel_ids,
             dry_run,
         )
         return 0
@@ -184,7 +215,7 @@ def run(mode: str, dry_run: bool, fetch=fetch_products) -> int:
         return 0
 
     for msg in build_messages(new_docs, total):
-        send_discord(msg, webhook, dry_run)
+        send_discord(msg, token, channel_ids, dry_run)
     if not dry_run:
         save_state(notified | {doc_key(d) for d in new_docs})
     print(f"{len(new_docs)} 件を通知しました。")
@@ -198,7 +229,7 @@ def main() -> int:
     args = p.parse_args()
     try:
         return run(args.mode, args.dry_run)
-    except FetchError as e:
+    except (FetchError, DiscordError) as e:
         print(e)
         return 1
 
