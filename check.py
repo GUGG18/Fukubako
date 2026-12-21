@@ -8,7 +8,8 @@ GitHub Actions から 15 分おきに動かす前提。追加のライブラリ�
   python check.py --mode check --dry-run   # Discord に送らず画面に出すだけ
 
 環境変数:
-  DISCORD_WEBHOOK_URL  Discord の Webhook URL（GitHub の Secret に入れる）
+  DISCORD_WEBHOOK_URL  Discord の Webhook URL（GitHub の Secret に入れる）。
+                       複数のサーバーやチャンネルに送るときは 1 行に 1 つずつ並べる。
 """
 
 from __future__ import annotations
@@ -137,14 +138,15 @@ def build_messages(new_docs: list[dict], total: int) -> list[str]:
     return messages
 
 
-def send_discord(content: str, webhook_url: str | None, dry_run: bool) -> None:
-    if dry_run or not webhook_url:
-        print("---- Discord に送る内容（送信はしていません）----")
-        print(content)
-        return
+def parse_webhooks(raw: str) -> list[str]:
+    """Secret の中身を 1 行 1 URL として読む（空行と前後の空白は無視）。"""
+    return [line.strip() for line in raw.splitlines() if line.strip()]
+
+
+def post_one(url: str, content: str) -> None:
     payload = json.dumps({"content": content}).encode("utf-8")
     req = urllib.request.Request(
-        webhook_url,
+        url,
         data=payload,
         headers={"Content-Type": "application/json", "User-Agent": DISCORD_USER_AGENT},
         method="POST",
@@ -160,22 +162,55 @@ def send_discord(content: str, webhook_url: str | None, dry_run: bool) -> None:
             raise
 
 
+def describe_error(e: Exception) -> str:
+    # URL はログに出さない（知っている人なら誰でも投稿できる鍵のため）
+    if isinstance(e, urllib.error.HTTPError):
+        hint = {
+            401: "URL が無効です",
+            404: "Webhook が見つかりません（削除されたか、URL の写し間違い）",
+        }.get(e.code, "")
+        return f"HTTP {e.code} {hint}".strip()
+    return type(e).__name__
+
+
+def send_discord(content: str, webhooks: list[str], dry_run: bool) -> tuple[int, list[str]]:
+    """全部の Webhook に送る。(成功した数, 失敗の説明リスト) を返す。1 つ失敗しても残りには送る。"""
+    if dry_run or not webhooks:
+        print(f"---- Discord（{len(webhooks)} か所）に送る内容（送信はしていません）----")
+        print(content)
+        return len(webhooks), []
+    ok, failures = 0, []
+    for i, url in enumerate(webhooks, start=1):
+        if not url.startswith(("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/",
+                               "https://ptb.discord.com/api/webhooks/", "https://canary.discord.com/api/webhooks/")) \
+                and not os.environ.get("ALLOW_ANY_WEBHOOK"):
+            failures.append(f"{i} 行目: Discord の Webhook URL の形ではありません")
+            continue
+        try:
+            post_one(url, content)
+            ok += 1
+        except (urllib.error.URLError, TimeoutError) as e:
+            failures.append(f"{i} 行目: {describe_error(e)}")
+    return ok, failures
+
+
 def run(mode: str, dry_run: bool, fetch=fetch_products) -> int:
-    webhook = os.environ.get("DISCORD_WEBHOOK_URL", "").strip() or None
-    if not webhook and not dry_run:
+    webhooks = parse_webhooks(os.environ.get("DISCORD_WEBHOOK_URL", ""))
+    if not webhooks and not dry_run:
         print("DISCORD_WEBHOOK_URL が設定されていません。GitHub の Secret を確かめてください。")
         return 1
+    print(f"送り先: {len(webhooks)} か所")
 
     total, docs = fetch()
     print(f"福箱2027: {total} 件")
 
     if mode == "test":
-        send_discord(
+        ok, failures = send_discord(
             f"✅ テスト通知です。晴れる屋の福箱2027は今 {total} 件載っています。\n{LIST_PAGE_URL}",
-            webhook,
+            webhooks,
             dry_run,
         )
-        return 0
+        return report(ok, failures, len(webhooks))
 
     notified = load_state()
     new_docs = [d for d in docs if doc_key(d) not in notified]
@@ -183,12 +218,26 @@ def run(mode: str, dry_run: bool, fetch=fetch_products) -> int:
         print("新しい福箱はありません。")
         return 0
 
+    ok_any, all_failures = False, []
     for msg in build_messages(new_docs, total):
-        send_discord(msg, webhook, dry_run)
-    if not dry_run:
+        ok, failures = send_discord(msg, webhooks, dry_run)
+        ok_any = ok_any or ok > 0
+        all_failures += [f for f in failures if f not in all_failures]
+    # 1 か所でも届いたら記録する（届かなかった所のために全員へ何度も送り直さないため）
+    if ok_any and not dry_run:
         save_state(notified | {doc_key(d) for d in new_docs})
     print(f"{len(new_docs)} 件を通知しました。")
-    return 0
+    return report(1 if ok_any else 0, all_failures, len(webhooks))
+
+
+def report(ok: int, failures: list[str], total: int) -> int:
+    if not failures:
+        print(f"{total} か所すべてに送りました。")
+        return 0
+    print(f"送れなかった送り先があります（{len(failures)} / {total} か所）:")
+    for f in failures:
+        print(f"  - {f}")
+    return 1
 
 
 def main() -> int:
