@@ -30,8 +30,7 @@ jobs:
 
       - name: 福箱をチェック
         env:
-          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
-          DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           MODE: ${{ github.event.inputs.mode || 'check' }}
         run: python3 check.py --mode "$MODE"
 
