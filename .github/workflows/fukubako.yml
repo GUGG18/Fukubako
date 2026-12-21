@@ -1,0 +1,45 @@
+name: 晴れる屋 福箱ウォッチ
+
+on:
+  schedule:
+    # 15分おき（GitHub側の混み具合で数分〜十数分遅れることがあります）
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check = 通常の見張り / test = テスト通知を1回送る"
+        type: choice
+        options:
+          - test
+          - check
+        default: test
+
+permissions:
+  contents: write   # 通知済みの記録（state/notified.json）を保存するため
+
+concurrency:
+  group: fukubako-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 福箱をチェック
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          MODE: ${{ github.event.inputs.mode || 'check' }}
+        run: python3 check.py --mode "$MODE"
+
+      - name: 通知済みの記録を保存
+        run: |
+          if [ -n "$(git status --porcelain state)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+            git add state
+            git commit -m "通知済みの福箱を記録"
+            git push
+          fi
